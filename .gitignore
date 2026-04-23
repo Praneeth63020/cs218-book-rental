@@ -1,0 +1,10 @@
+node_modules/
+cache/
+artifacts/
+coverage/
+coverage.json
+typechain-types/
+frontend/node_modules/
+frontend/build/
+.env
+*.log
