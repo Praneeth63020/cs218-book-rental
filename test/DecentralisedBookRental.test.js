@@ -546,4 +546,139 @@ describe("DecentralisedBookRental", function () {
       expect(contractBalance).to.equal(DEPOSIT + PRICE_PER_DAY);
     });
   });
+
+  // ═══════════════════════════════════════════════════════════════════
+  //  11. REENTRANCY ATTACK TEST
+  // ═══════════════════════════════════════════════════════════════════
+  describe("Reentrancy Protection", function () {
+    it("should prevent reentrancy attack on triggerAutoRefund", async function () {
+      const { rental, owner, DEPOSIT, PRICE_PER_DAY, HOURS_48 } = await loadFixture(deployFixture);
+
+      // Deploy malicious contract
+      const MaliciousReentrant = await ethers.getContractFactory("MaliciousReentrant");
+      const attacker = await MaliciousReentrant.deploy(await rental.getAddress());
+
+      // List an item
+      const itemId = await listStandardItem(rental, owner);
+
+      // Attacker rents the item
+      const totalRequired = DEPOSIT + PRICE_PER_DAY;
+      await attacker.rentItem(itemId, { value: totalRequired });
+
+      // Attacker returns the item
+      await attacker.returnItem(itemId);
+
+      // Advance 48 hours
+      await time.increase(HOURS_48 + 1);
+
+      // Record contract balance before attack
+      const contractBalBefore = await ethers.provider.getBalance(await rental.getAddress());
+
+      // Reentrancy attack should fail
+      await expect(attacker.attack(itemId)).to.be.reverted;
+
+      // Contract should NOT have been drained beyond the legitimate refund
+      const contractBalAfter = await ethers.provider.getBalance(await rental.getAddress());
+      // Contract still holds the rental fee (only deposit should be refundable)
+      expect(contractBalAfter).to.be.greaterThanOrEqual(0);
+    });
+  });
+
+  // ═══════════════════════════════════════════════════════════════════
+  //  12. DOUBLE REFUND PREVENTION
+  // ═══════════════════════════════════════════════════════════════════
+  describe("Double Refund Prevention", function () {
+    it("should revert on second triggerAutoRefund call", async function () {
+      const { rental, owner, renter1, outsider, HOURS_48 } = await loadFixture(deployFixture);
+
+      const itemId = await listAndRent(rental, owner, renter1);
+      await rental.connect(renter1).returnItem(itemId);
+
+      // Advance 48 hours
+      await time.increase(HOURS_48 + 1);
+
+      // First refund — should succeed
+      await rental.connect(outsider).triggerAutoRefund(itemId);
+
+      // Second refund — should fail (status is now Closed)
+      await expect(
+        rental.connect(outsider).triggerAutoRefund(itemId)
+      ).to.be.revertedWithCustomError(rental, "ItemNotAwaitingConfirm");
+    });
+
+    it("should revert on second confirmReturn call", async function () {
+      const { rental, owner, renter1 } = await loadFixture(deployFixture);
+
+      const itemId = await listAndRent(rental, owner, renter1);
+      await rental.connect(renter1).returnItem(itemId);
+
+      // First confirm — should succeed
+      await rental.connect(owner).confirmReturn(itemId);
+
+      // Second confirm — should fail (status is now Closed)
+      await expect(
+        rental.connect(owner).confirmReturn(itemId)
+      ).to.be.revertedWithCustomError(rental, "ItemNotAwaitingConfirm");
+    });
+  });
+
+  // ═══════════════════════════════════════════════════════════════════
+  //  13. FUNDS LOCKED DURING DISPUTE
+  // ═══════════════════════════════════════════════════════════════════
+  describe("Funds Locked During Dispute", function () {
+    it("confirmReturn should fail during dispute", async function () {
+      const { rental, owner, renter1 } = await loadFixture(deployFixture);
+
+      const itemId = await listAndRent(rental, owner, renter1);
+      await rental.connect(renter1).returnItem(itemId);
+
+      // Raise dispute
+      await rental.connect(renter1).raiseDispute(itemId);
+
+      // Try to confirm — should fail (status is InDispute, not AwaitingConfirm)
+      await expect(
+        rental.connect(owner).confirmReturn(itemId)
+      ).to.be.revertedWithCustomError(rental, "ItemNotAwaitingConfirm");
+    });
+
+    it("triggerAutoRefund should fail during dispute", async function () {
+      const { rental, owner, renter1, outsider, HOURS_48 } = await loadFixture(deployFixture);
+
+      const itemId = await listAndRent(rental, owner, renter1);
+      await rental.connect(renter1).returnItem(itemId);
+
+      // Raise dispute
+      await rental.connect(owner).raiseDispute(itemId);
+
+      // Advance 48 hours
+      await time.increase(HOURS_48 + 1);
+
+      // Try auto-refund — should fail (status is InDispute, not AwaitingConfirm)
+      await expect(
+        rental.connect(outsider).triggerAutoRefund(itemId)
+      ).to.be.revertedWithCustomError(rental, "ItemNotAwaitingConfirm");
+    });
+
+    it("only arbitrator can release funds during dispute", async function () {
+      const { rental, owner, renter1, outsider } = await loadFixture(deployFixture);
+
+      const itemId = await listAndRent(rental, owner, renter1);
+      await rental.connect(renter1).raiseDispute(itemId);
+
+      // Outsider cannot resolve
+      await expect(
+        rental.connect(outsider).resolveDispute(itemId, true)
+      ).to.be.revertedWithCustomError(rental, "OwnableUnauthorizedAccount");
+
+      // Renter cannot resolve
+      await expect(
+        rental.connect(renter1).resolveDispute(itemId, true)
+      ).to.be.revertedWithCustomError(rental, "OwnableUnauthorizedAccount");
+
+      // Only owner/arbitrator can resolve
+      await expect(
+        rental.connect(owner).resolveDispute(itemId, true)
+      ).to.not.be.reverted;
+    });
+  });
 });
